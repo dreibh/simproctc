@@ -142,9 +142,8 @@ ADD_LIBRARY(libpropertyformatter STATIC
             displaywidth.cc
             propertyformatter.cc)
 TARGET_INCLUDE_DIRECTORIES(libpropertyformatter
-                           PRIVATE ${Intl_INCLUDE_DIRS})
-TARGET_LINK_LIBRARIES(libpropertyformatter PRIVATE
-                      ${Intl_LIBRARIES})
+                           PRIVATE . 
+                                   ${Intl_INCLUDE_DIRS})
 
 
 # ====== libfileio ==========================================================
@@ -177,7 +176,8 @@ TARGET_LINK_LIBRARIES(libfileio
 # ====== Create Summary Tool ================================================
 ADD_EXECUTABLE(createsummary createsummary.cc debug.h)
 TARGET_INCLUDE_DIRECTORIES(createsummary
-                           PRIVATE ${LIBIBERTY_INCLUDE_DIR})
+                           PRIVATE .
+                                   ${LIBIBERTY_INCLUDE_DIR})
 TARGET_LINK_LIBRARIES(createsummary
                       PRIVATE libpropertyformatter
                               libfileio
@@ -186,7 +186,7 @@ TARGET_LINK_LIBRARIES(createsummary
 # ====== Combine Summaries Tool =============================================
 ADD_EXECUTABLE(combinesummaries combinesummaries.cc)
 TARGET_INCLUDE_DIRECTORIES(combinesummaries
-                           PRIVATE libfileio
+                           PRIVATE .
                                    ${LIBIBERTY_INCLUDE_DIR})
 TARGET_LINK_LIBRARIES(combinesummaries
                       PRIVATE libpropertyformatter
@@ -196,7 +196,8 @@ TARGET_LINK_LIBRARIES(combinesummaries
 # ====== Extract Vectors Tool ===============================================
 ADD_EXECUTABLE(extractvectors extractvectors.cc)
 TARGET_INCLUDE_DIRECTORIES(extractvectors
-                           PRIVATE ${LIBIBERTY_INCLUDE_DIR})
+                           PRIVATE .
+                                   ${LIBIBERTY_INCLUDE_DIR})
 TARGET_LINK_LIBRARIES(extractvectors
                       PRIVATE libpropertyformatter
                               libfileio
