@@ -7,7 +7,7 @@
  *        |_| \_|\___|\__|_|   \___|_|  |_| |_|  |_|\___|\__\___|_|
  *
  *                  NetPerfMeter -- Network Performance Meter
- *                 Copyright (C) 2009-2026 by Thomas Dreibholz
+ *                 Copyright (C) 2009-2027 by Thomas Dreibholz
  * ==========================================================================
  *
  * This program is free software: you can redistribute it and/or modify
@@ -30,11 +30,11 @@
 #ifndef PACKAGE_VERSION_H
 #define PACKAGE_VERSION_H
 
-#define PROJECT_VERSION_MAJOR    "2"
+#define PROJECT_VERSION_MAJOR    "3"
 #define PROJECT_VERSION_MINOR    "0"
-#define PROJECT_VERSION_PATCH    "13"
-#define PROJECT_VERSION          "2.0.13"
-#define PROJECT_PACKAGE          "netperfmeter-2.0.13"
+#define PROJECT_VERSION_PATCH    "0"
+#define PROJECT_VERSION          "3.0.0"
+#define PROJECT_PACKAGE          "netperfmeter-3.0.0"
 
 #define PROJECT_HOMEPAGE_URL     "https://www.nntb.no/~dreibh/netperfmeter"
 #define PROJECT_SOURCE_URL       "https://github.com/dreibh/netperfmeter"
@@ -45,7 +45,8 @@
 #define CREATESUMMARY_VERSION    PROJECT_VERSION
 #define COMBINESUMMARIES_VERSION PROJECT_VERSION
 #define EXTRACTVECTORS_VERSION   PROJECT_VERSION
-#define GETABSTIME_VERSION       PROJECT_VERSION
 #define RUNTIMEESTIMATOR_VERSION PROJECT_VERSION
+#define GETABSTIME_VERSION       PROJECT_VERSION
+#define GETRELATIVEPATH_VERSION  PROJECT_VERSION
 
 #endif

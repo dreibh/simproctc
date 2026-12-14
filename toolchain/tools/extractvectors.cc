@@ -7,7 +7,7 @@
  *        |_| \_|\___|\__|_|   \___|_|  |_| |_|  |_|\___|\__\___|_|
  *
  *                  NetPerfMeter -- Network Performance Meter
- *                 Copyright (C) 2009-2026 by Thomas Dreibholz
+ *                 Copyright (C) 2009-2027 by Thomas Dreibholz
  * ==========================================================================
  *
  * This program is free software: you can redistribute it and/or modify
@@ -29,18 +29,26 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
+#include <clocale>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <format>
 #include <iostream>
 #include <map>
 #include <string>
 #include <string_view>
 #include <vector>
 #include <getopt.h>
-#include <unistd.h>
+
+#if defined(ENABLE_NLS)
+#include <libintl.h>
+#else
+#define gettext(s) (s)
+#endif
 
 #if defined(HAVE_LIBIBERTY)
 #include <libiberty.h>
@@ -50,8 +58,6 @@ int getopt_long_only(int argc, char* const* argv, const char* optstring,
 }
 #endif
 
-#if __has_include(<format>)
-#include <format>
 template<typename... Args>
 static inline std::string formatText(const std::string_view fmt, const Args&... args)
 {
@@ -62,18 +68,12 @@ static inline std::string formatText(const std::string_view fmt, const Args&... 
       return std::string(fmt);
    }
 }
-#else
-template<typename... Args>
-static inline std::string formatText(const std::string_view fmt, const Args&...)
-{
-   return std::string(fmt);
-}
-#endif
 
 #include "fileio.h"
 #include "inputfile.h"
 #include "outputfile.h"
 #include "package-version.h"
+#include "propertyformatter.h"
 
 
 struct VectorInfo
@@ -91,13 +91,126 @@ struct VectorMetadata
 };
 
 
+// ###### Parse OMNeT++ vector definition line ##############################
+// Format: vector <id> <object> <"quoted name"|unquoted_name> ETV
+static bool parseVectorDefinition(std::string_view line,
+                                  unsigned int&    vectorID,
+                                  std::string&     objectName,
+                                  std::string&     vectorName)
+{
+   if(!line.starts_with("vector ") && !line.starts_with("vector\t")) {
+      return false;
+   }
+   line.remove_prefix(7);
+
+   auto skipWS = [&]() {
+      while(!line.empty() && ((line.front() == ' ') || (line.front() == '\t'))) {
+         line.remove_prefix(1);
+      }
+   };
+
+   // 1. Vector ID (unsigned integer)
+   skipWS();
+   if(line.empty()) {
+      return false;
+   }
+   size_t idEnd = 0;
+   while((idEnd < line.size()) && (line[idEnd] != ' ') && (line[idEnd] != '\t')) {
+      idEnd++;
+   }
+   unsigned int parsedID = 0;
+   const auto [ptr, ec] = std::from_chars(line.data(), line.data() + idEnd, parsedID);
+   if((ec != std::errc{}) || (ptr != line.data() + idEnd)) {
+      return false;
+   }
+   line.remove_prefix(idEnd);
+
+   // 2. Object name (quoted or unquoted token)
+   skipWS();
+   if(line.empty()) {
+      return false;
+   }
+   if(line.front() == '"') {
+      line.remove_prefix(1);
+      const size_t closeQuote = line.find('"');
+      if(closeQuote == std::string_view::npos) {
+         return false;
+      }
+      objectName.assign(line.substr(0, closeQuote));
+      line.remove_prefix(closeQuote + 1);
+      if(!line.empty() && (line.front() != ' ') && (line.front() != '\t')) {
+         return false;
+      }
+   }
+   else {
+      size_t objEnd = 0;
+      while((objEnd < line.size()) && (line[objEnd] != ' ') && (line[objEnd] != '\t')) {
+         objEnd++;
+      }
+      objectName.assign(line.substr(0, objEnd));
+      line.remove_prefix(objEnd);
+   }
+   if(objectName.empty()) {
+      return false;
+   }
+
+   // 3. Vector name (quoted or unquoted) followed by "ETV"
+   skipWS();
+   while(!line.empty() && ((line.back() == ' ') || (line.back() == '\t'))) {
+      line.remove_suffix(1);
+   }
+   if(line.empty()) {
+      return false;
+   }
+
+   if(line.front() == '"') {
+      line.remove_prefix(1);
+      const size_t closeQuote = line.find('"');
+      if(closeQuote == std::string_view::npos) {
+         return false;
+      }
+      vectorName.assign(line.substr(0, closeQuote));
+      line.remove_prefix(closeQuote + 1);
+      if(line.empty() || ((line.front() != ' ') && (line.front() != '\t'))) {
+         return false;
+      }
+      skipWS();
+      if(line != "ETV") {
+         return false;
+      }
+   }
+   else {
+      // Unquoted vector name must end with whitespace + "ETV"
+      if((line.size() < 4) || !line.ends_with("ETV")) {
+         return false;
+      }
+      const char beforeETV = line[line.size() - 4];
+      if((beforeETV != ' ') && (beforeETV != '\t')) {
+         return false;
+      }
+      line.remove_suffix(3);
+      while(!line.empty() && ((line.back() == ' ') || (line.back() == '\t'))) {
+         line.remove_suffix(1);
+      }
+      if(line.empty() || (line.find('"') != std::string_view::npos)) {
+         return false;
+      }
+      vectorName.assign(line);
+   }
+
+   vectorID = parsedID;
+   return true;
+}
+
+
 // ###### Read and process data file ########################################
 static unsigned long long extractVectors(InputFile&               inputFile,
                                          OutputFile&              outputFile,
                                          const bool               defaultVectorSplittingMode,
                                          std::vector<VectorInfo>& vectorsToExtract,
                                          const bool               addLineNumbers,
-                                         const char*              separator)
+                                         const char*              separator,
+                                         const bool               quietMode)
 {
    std::map<unsigned int, VectorMetadata> vectorMap;
    unsigned long long                     outputLine  = 0;
@@ -125,7 +238,8 @@ static unsigned long long extractVectors(InputFile&               inputFile,
          if((inputFile.getLine() == 1) &&
             (std::sscanf(inBuffer, "version %u", &version) == 1)) {
             if(version != 2) {
-               std::cerr << "ERROR: Got unknown version number " << version << " (expected 2)\n";
+               // TRANSLATORS: Error message when input file has an unsupported version number. {} is the found version number.
+               std::cerr << formatText(gettext("ERROR: Got unknown version number {} (expected 2)!"), version) << "\n";
                std::exit(1);
             }
             versionOkay = true;
@@ -134,7 +248,8 @@ static unsigned long long extractVectors(InputFile&               inputFile,
             outputLine++;
          }
          else {
-            std::cerr << "ERROR: Missing \"version\" entry in input file!\n";
+            // TRANSLATORS: Error message when the first line of the input file is not a "version" header.
+            std::cerr << gettext("ERROR: Missing \"version\" entry in input file!") << "\n";
             std::exit(1);
          }
       }
@@ -145,8 +260,9 @@ static unsigned long long extractVectors(InputFile&               inputFile,
          double       simTime  = 0.0;
          double       value    = 0.0;
          int          n        = 0;
-         if(std::sscanf(inBuffer, "%u %u %lf %lf%n",
-                        &vectorID, &event, &simTime, &value, &n) == 4) {
+         if((std::sscanf(inBuffer, "%u %u %lf %lf%n",
+                         &vectorID, &event, &simTime, &value, &n) == 4) &&
+            (std::string_view(inBuffer + n).find_first_not_of(" \t") == std::string_view::npos)) {
             const auto found = vectorMap.find(vectorID);
             if(found != vectorMap.end()) {
                if(addLineNumbers) {
@@ -173,13 +289,12 @@ static unsigned long long extractVectors(InputFile&               inputFile,
          }
 
          // ====== Handle vector definition =================================
-         else if(std::strncmp(inBuffer, "vector ", 7) == 0) {
-            char objectName[1024];
-            char vectorName[1024];
-            if((std::sscanf(inBuffer, "vector %u %1022s \"%1022[^\\\"]\" ETV",
-                            &vectorID, objectName, vectorName) == 3) ||
-               (std::sscanf(inBuffer, "vector %u %1022s %1022[^\\\"] ETV",
-                            &vectorID, objectName, vectorName) == 3)) {
+         else if((std::strncmp(inBuffer, "vector ", 7) == 0) ||
+                 (std::strncmp(inBuffer, "vector\t", 7) == 0)) {
+            std::string objectName;
+            std::string vectorName;
+            if(parseVectorDefinition(std::string_view(inBuffer, len),
+                                     vectorID, objectName, vectorName)) {
                bool includeVector = vectorsToExtract.empty();
                bool splitMode     = defaultVectorSplittingMode;
 
@@ -196,32 +311,38 @@ static unsigned long long extractVectors(InputFile&               inputFile,
                }
 
                if(includeVector) {
-                  std::string vName(vectorName);
                   std::string splitName;
                   if(splitMode) {
-                     const auto lastSpace = vName.rfind(' ');
+                     const auto lastSpace = vectorName.rfind(' ');
                      if(lastSpace != std::string::npos) {
-                        splitName = vName.substr(lastSpace + 1);
-                        vName.erase(lastSpace);
+                        splitName = vectorName.substr(lastSpace + 1);
+                        vectorName.erase(lastSpace);
                      }
-                     std::cout << "Adding vector \"" << vName << "\", split \""
-                               << splitName << "\" of object " << objectName << " ...\n";
+                     if(!quietMode) {
+                        // TRANSLATORS: Status message when adding a vector with split parameter. Placeholders: {} 1: vector name, 2: split parameter, 3: object name.
+                        std::cout << formatText(gettext("Adding vector \"{}\", split \"{}\" of object {} ..."),
+                                                vectorName, splitName, objectName) << "\n";
+                     }
                   }
                   else {
-                     std::cout << "Adding vector \"" << vName << "\" of object "
-                               << objectName << " ...\n";
+                     if(!quietMode) {
+                        // TRANSLATORS: Status message when adding a vector without split parameter. Placeholders: {} 1: vector name, 2: object name.
+                        std::cout << formatText(gettext("Adding vector \"{}\" of object {} ..."),
+                                                vectorName, objectName) << "\n";
+                     }
                   }
 
                   vectorMap.emplace(vectorID, VectorMetadata {
-                     .name   = std::move(vName),
+                     .name   = std::move(vectorName),
                      .split  = std::move(splitName),
-                     .object = std::string(objectName)
+                     .object = std::move(objectName)
                   });
                }
             }
             else {
-               std::cerr << "ERROR: Unexpected vector definition on input file "
-                         << inputFile.getLine() << "!\n";
+               // TRANSLATORS: Error message when a vector definition line cannot be parsed. {} is the line number.
+               std::cerr << formatText(gettext("ERROR: Unexpected vector definition on input line {}!"),
+                                       inputFile.getLine()) << "\n";
                std::exit(1);
             }
          }
@@ -233,15 +354,16 @@ static unsigned long long extractVectors(InputFile&               inputFile,
       std::ranges::count_if(vectorsToExtract, [](const VectorInfo& v) { return v.found; })
    );
    if((uniqueFoundPrefixes < vectorsToExtract.size()) && !vectorsToExtract.empty()) {
-      std::cerr << "WARNING: Found only " << uniqueFoundPrefixes << " of "
-                << vectorsToExtract.size() << " specified!\n";
+      // TRANSLATORS: Warning message when fewer vector prefixes matched than requested. Placeholders: {} 1: matched count, 2: requested count.
+      std::cerr << formatText(gettext("WARNING: Found only {} of {} specified!"),
+                              uniqueFoundPrefixes, vectorsToExtract.size()) << "\n";
    }
 
    return outputLine;
 }
 
 
-// ###### Version #==========================================================
+// ###### Version ###########################################################
 [[noreturn]] static void version()
 {
    std::cout << "ExtractVectors " << EXTRACTVECTORS_VERSION << "\n";
@@ -250,7 +372,7 @@ static unsigned long long extractVectors(InputFile&               inputFile,
 
 
 // ------ BEGIN-OF-USAGE-BLOCK ------
-// ###### Usage #============================================================
+// ###### Usage #############################################################
 #define HEADER(s)    "\x1b[4m" << (s) << "\x1b[0m"
 #define CMD(s)       "\x1b[1m" << (s) << "\x1b[0m"
 #define OPT(s)       "\x1b[1m" s "\x1b[0m"
@@ -262,35 +384,45 @@ static unsigned long long extractVectors(InputFile&               inputFile,
 [[ noreturn ]]
 static void usage(const char* program, const int exitCode)
 {
+   // TRANSLATORS: Text direction: LTR (Left-to-Right) or RTL (Right-to-Left)
+   const bool rtl = (std::string(gettext("LTR")) == "RTL");
    const std::string manpage(std::string("\x1b[1m") +
                              std::filesystem::path(program).stem().string() +
                              std::string("\x1b[0m"));
-   const std::string homepage(std::string("\x1b[1m\x1b]8;;") +
+   const std::string homepage((rtl ? std::string("\xe2\x80\x8e") : std::string("")) +
+                              std::string("[\x1b[1m\x1b]8;;") +
                               std::string(PROJECT_HOMEPAGE_URL) +
                               "\a" + std::string(PROJECT_HOMEPAGE_URL) + "\a" +
-                              std::string("\x1b]8;;\a\x1b[0m"));
-   const std::string repository(std::string("\x1b[1m\x1b]8;;") +
+                              std::string("\x1b]8;;\a\x1b[0m]") +
+                              (rtl ? std::string("\xe2\x80\x8f") : std::string("")));
+   const std::string repository((rtl ? std::string("\xe2\x80\x8e") : std::string("")) +
+                                std::string("[\x1b[1m\x1b]8;;") +
                                 std::string(PROJECT_SOURCE_URL) +
                                 "\a" + std::string(PROJECT_SOURCE_URL) + "\a" +
-                                std::string("\x1b]8;;\a\x1b[0m"));
+                                std::string("\x1b]8;;\a\x1b[0m]") +
+                                (rtl ? std::string("\xe2\x80\x8f") : std::string("")));
 
-   std::cerr << HEADER("Usage:") << "\n"
-             << CMD(program) << " "
-                ARG("input_file") " " ARG("output_file") "\n"
+   // TRANSLATORS: Command-line syntax message prefix:
+   // "Usage: <program> [options]".
+   std::cerr << HEADER(gettext("Usage:")) << "\n"
+             << CMD(program) << "\n"
                    ENTRY(OPT("-c") " " ARG("level") PIPE OPT("--compress") " " ARG("level"))
                    ENTRY(OPT("-s") " " ARG("separator") PIPE OPT("--separator") " " ARG("separator"))
                    ENTRY(OPT("-l") PIPE OPT("--line-numbers") PIPE OPT("-n") PIPE OPT("--no-line-numbers"))
                    ENTRY(OPT("-p") PIPE OPT("--split") PIPE OPT("-a") PIPE OPT("--no-split"))
                    ENTRY(OPT("-q") PIPE OPT("--quiet"))
+                   "\t" ARG("input_file") " " ARG("output_file") "\n"
                    ENTRY(ARG("[!]vector_name_prefix") " " SYN("[") "..." SYN("]"))
              << CMD(program) << "\n"
                    ENTRY(OPT("-h") PIPE OPT("--help"))
              << CMD(program) << "\n"
                    ENTRY(OPT("-v") PIPE OPT("--version"))
              << "\n"
-             << formatText("For further information, see the man page for {}, read the documentation at [{}], examine the source code at [{}], or consult your favourite LLM.",
+             // TRANSLATORS: Informational message at the end of usage:
+             // {0} = manpage name, {1} = documentation URL, {2} = repository URL
+             << formatText(gettext("For further information, see the man page for {0}, read the documentation at {1}, examine the source code at {2}, or consult your favourite LLM."),
                            manpage, homepage, repository) << "\n";
-   exit(exitCode);
+   std::exit(exitCode);
 }
 // ------ END-OF-USAGE-BLOCK ------
 
@@ -298,6 +430,33 @@ static void usage(const char* program, const int exitCode)
 // ###### Main program ======================================================
 int main(int argc, char** argv)
 {
+   // ====== Initialise locale support ======================================
+   if(std::setlocale(LC_ALL, "") == nullptr) {
+      std::setlocale(LC_ALL, "C.UTF-8");
+   }
+   std::setlocale(LC_NUMERIC, "C");   // Use "." for fractional numbers!
+
+   // ====== Initialise i18n support ========================================
+#if defined(ENABLE_NLS)
+#if !defined(_WIN32)
+   const char* textdomaindir     = std::getenv("TEXTDOMAINDIR");
+#else
+   char*       textdomaindir     = nullptr;
+   size_t      textdomaindirsize = 0;
+   _dupenv_s(&textdomaindir, &textdomaindirsize, "TEXTDOMAINDIR");
+#endif
+   bindtextdomain("extractvectors",
+                  ( ((textdomaindir) && (textdomaindir[0] != 0x00)) ?
+                       textdomaindir : PROJECT_LOCALEDIR ));
+#if defined(_WIN32)
+   if(textdomaindir) {
+       free(textdomaindir);
+   }
+#endif
+   bind_textdomain_codeset("extractvectors", "UTF-8");
+   textdomain("extractvectors");
+#endif
+
    bool                    addLineNumbers      = false;
    int                     explicitLevel       = -1;
    const char*             separator           = "\t";
@@ -373,14 +532,18 @@ int main(int argc, char** argv)
    unsigned int compressionLevel = 0;
    if(explicitLevel >= 0) {
       if(!isValidCompressionLevel(outputFileFormat, explicitLevel)) {
-         std::cerr << "ERROR: Compression level " << explicitLevel
-                   << " is invalid for format " << getFormatName(outputFileFormat) << "!\n";
+         // TRANSLATORS: Error message when requested compression level is invalid for the output format. Placeholders: {} 1: compression level, 2: format name.
+         std::cerr << formatText(gettext("ERROR: Compression level {} is invalid for format {}!"),
+                                 explicitLevel, getFormatName(outputFileFormat)) << "\n";
          if(outputFileFormat == FileFormat::Plain) {
-            std::cerr << "Compression level for Plain format must be 0.\n";
+            // TRANSLATORS: Hint that Plain (uncompressed) output only accepts compression level 0.
+            std::cerr << gettext("Compression level for Plain format must be 0.") << "\n";
          }
          else {
-            std::cerr << "Allowed range: " << getMinCompressionLevel(outputFileFormat)
-                      << " to " << getMaxCompressionLevel(outputFileFormat) << "\n";
+            // TRANSLATORS: Allowed compression level range hint. Placeholders: {} 1: minimum level, 2: maximum level.
+            std::cerr << formatText(gettext("Allowed range: {} to {}"),
+                                    getMinCompressionLevel(outputFileFormat),
+                                    getMaxCompressionLevel(outputFileFormat)) << "\n";
          }
          std::exit(1);
       }
@@ -392,12 +555,37 @@ int main(int argc, char** argv)
 
    // ====== Print information ==============================================
    if(!quietMode) {
-      std::cout << "ExtractVectors " << EXTRACTVECTORS_VERSION << "\n"
-                << "* Vector Splitting:  " << (vectorSplittingMode ? "on" : "off") << "\n"
-                << "* Input Format:      " << getFormatName(inputFileFormat) << "\n"
-                << "* Output Format:     " << getFormatName(outputFileFormat) << "\n"
-                << "* Compression Level: " << compressionLevel << "\n"
-                << "\n";
+      // TRANSLATORS: Text direction: LTR (Left-to-Right) or RTL (Right-to-Left)
+      const bool rtl = (std::string_view(gettext("LTR")) == "RTL");
+      PropertyFormatter formatter("   ", { "", "- ", "+ " }, "=", rtl);
+      formatter.addLine(0, std::format("ExtractVectors {}", EXTRACTVECTORS_VERSION));
+      formatter.add(1,
+                    // TRANSLATORS: Status label for vector name splitting mode.
+                    gettext("Vector Splitting"),
+                    vectorSplittingMode ? /* TRANSLATORS: Boolean state label when an option is enabled. */  gettext("on")
+                                        : /* TRANSLATORS: Boolean state label when an option is disabled. */ gettext("off"));
+      formatter.add(1,
+                    // TRANSLATORS: Status label for detected input file compression format.
+                    gettext("Input Format"),
+                    std::string(getFormatName(inputFileFormat)));
+      formatter.add(1,
+                    // TRANSLATORS: Status label for detected output file compression format.
+                    gettext("Output Format"),
+                    std::string(getFormatName(outputFileFormat)));
+      formatter.add(1,
+                    // TRANSLATORS: Status label for selected output compression level.
+                    gettext("Compression Level"),
+                    std::to_string(compressionLevel));
+      formatter.add(1,
+                    // TRANSLATORS: Status label for output column separator.
+                    gettext("Separator"),
+                    std::format("\"{}\"", separator));
+      formatter.add(1,
+                    // TRANSLATORS: Status label for output line numbering.
+                    gettext("Line Numbers"),
+                    addLineNumbers ? /* TRANSLATORS: Boolean state label when an option is enabled. */  gettext("on")
+                                   : /* TRANSLATORS: Boolean state label when an option is disabled. */ gettext("off"));
+      std::cout << formatter << "\n";
    }
 
    // ====== Parse vector name prefixes =====================================
@@ -429,7 +617,7 @@ int main(int argc, char** argv)
 
       const unsigned long long lines = extractVectors(inputFile, outputFile,
                                                       vectorSplittingMode, vectorsToExtract,
-                                                      addLineNumbers, separator);
+                                                      addLineNumbers, separator, quietMode);
 
       inputFile.finish();
 
@@ -438,7 +626,8 @@ int main(int argc, char** argv)
       outputFile.finish(true, &in, &out);
 
       if(!quietMode) {
-         std::cout << "Wrote " << lines << " lines";
+         // TRANSLATORS: Summary message showing number of written output lines. {} is the line count.
+         std::cout << formatText(gettext("Wrote {} lines"), lines);
          if(in > 0) {
             std::cout << " (" << in << " -> " << out << " - "
                       << (static_cast<double>(out) * 100.0 / static_cast<double>(in)) << "%)";
